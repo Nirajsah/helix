@@ -1,6 +1,6 @@
 use crate::{
     commands::{self, OnKeyCallback, OnKeyCallbackKind},
-    compositor::{Component, Context, Event, EventResult},
+    compositor::{Component, Compositor, Context, Event, EventResult},
     events::{OnModeSwitch, PostCommand},
     handlers::completion::CompletionItem,
     key,
@@ -44,6 +44,8 @@ pub struct EditorView {
     spinners: ProgressSpinners,
     /// Tracks if the terminal window is focused by reaction to terminal focus events
     terminal_focused: bool,
+    /// Persistent NvChad-style file tree on the left, toggled with `space e`.
+    pub explorer: Option<super::explorer::Explorer>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +69,93 @@ impl EditorView {
             completion: None,
             spinners: ProgressSpinners::default(),
             terminal_focused: true,
+            explorer: None,
         }
+    }
+
+    /// Toggle the persistent file explorer panel, creating it on first use.
+    pub fn toggle_explorer(&mut self, root: PathBuf) {
+        match &mut self.explorer {
+            Some(explorer) => explorer.toggle(root),
+            None => self.explorer = Some(super::explorer::Explorer::new(root)),
+        }
+    }
+
+    /// Build the bottom input prompt for an explorer create/rename/delete.
+    fn explorer_prompt(op: super::explorer::Op, editor: &Editor) -> super::Prompt {
+        use super::explorer::Op;
+        use super::PromptEvent;
+        use std::borrow::Cow;
+
+        let (title, line, op): (Cow<'static, str>, String, Op) = match op {
+            Op::Create(dir) => (
+                "create: ".into(),
+                format!("{}/", dir.display()),
+                Op::Create(PathBuf::new()),
+            ),
+            Op::Rename(path) => {
+                let line = path.display().to_string();
+                ("rename: ".into(), line, Op::Rename(path))
+            }
+            Op::Delete(path) => (
+                Cow::Owned(format!("delete {}? (y/N): ", path.display())),
+                String::new(),
+                Op::Delete(path),
+            ),
+            other => (Cow::Borrowed(""), String::new(), other),
+        };
+
+        super::Prompt::new(
+            title,
+            None,
+            |_editor: &Editor, _input: &str| Vec::new(),
+            move |cx: &mut Context, input: &str, event: PromptEvent| {
+                if event != PromptEvent::Validate {
+                    return;
+                }
+                let input = input.trim();
+                let result: std::io::Result<String> = match &op {
+                    Op::Create(_) => {
+                        let path = PathBuf::from(input);
+                        if input.ends_with('/') {
+                            std::fs::create_dir_all(&path).map(|_| {
+                                format!("Created directory {}", path.display())
+                            })
+                        } else {
+                            if let Some(parent) = path.parent() {
+                                if let Err(err) = std::fs::create_dir_all(parent) {
+                                    cx.editor.set_error(format!("{err}"));
+                                    return;
+                                }
+                            }
+                            std::fs::File::create(&path)
+                                .map(|_| format!("Created {}", path.display()))
+                        }
+                    }
+                    Op::Rename(old) => std::fs::rename(old, input).map(|_| {
+                        format!("Renamed to {input}")
+                    }),
+                    Op::Delete(path) => {
+                        if !matches!(input, "y" | "Y" | "yes") {
+                            cx.editor.set_status("Delete cancelled");
+                            return;
+                        }
+                        let res = if path.is_dir() {
+                            std::fs::remove_dir_all(path)
+                        } else {
+                            std::fs::remove_file(path)
+                        };
+                        res.map(|_| format!("Deleted {}", path.display()))
+                    }
+                    _ => return,
+                };
+                match result {
+                    Ok(msg) => cx.editor.set_status(msg),
+                    Err(err) => cx.editor.set_error(format!("{err}")),
+                }
+            },
+        )
+        .with_line(line, editor)
     }
 
     pub fn spinners_mut(&mut self) -> &mut ProgressSpinners {
@@ -1198,6 +1286,32 @@ impl EditorView {
             ..
         } = *event;
 
+        // Drag the divider between the explorer and the editor to resize the
+        // panel. Grabbing the divider column starts a resize; subsequent drags
+        // move it; releasing the button ends it. Handled before anything else
+        // so the click never falls through to the buffer underneath.
+        if let Some(explorer) = self.explorer.as_mut() {
+            if explorer.is_open() {
+                match kind {
+                    MouseEventKind::Down(MouseButton::Left)
+                        if column == explorer.divider_column() =>
+                    {
+                        explorer.begin_resize();
+                        return EventResult::Consumed(None);
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) if explorer.is_resizing() => {
+                        explorer.resize_to(column);
+                        return EventResult::Consumed(None);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) if explorer.is_resizing() => {
+                        explorer.end_resize();
+                        return EventResult::Consumed(None);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let pos_and_view = |editor: &Editor, row, column, ignore_virtual_text| {
             editor.tree.views().find_map(|(view, _focus)| {
                 view.pos_at_screen_coords(
@@ -1475,6 +1589,55 @@ impl Component for EditorView {
                 // clear status
                 cx.editor.status_msg = None;
 
+                // While the panel is visible, Ctrl-k focuses the explorer
+                // (the left pane) and Ctrl-j focuses the editor (the right
+                // pane), so you can hop between them without closing it.
+                if self.explorer.as_ref().is_some_and(|e| e.is_open())
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    match key.code {
+                        KeyCode::Char('h') => {
+                            if let Some(explorer) = self.explorer.as_mut() {
+                                explorer.focus = true;
+                            }
+                            return EventResult::Consumed(None);
+                        }
+                        KeyCode::Char('l') => {
+                            if let Some(explorer) = self.explorer.as_mut() {
+                                explorer.focus = false;
+                            }
+                            return EventResult::Consumed(None);
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Route navigation keys to the file explorer while it is
+                // focused. Unhandled keys (e.g. `space e`) fall through so the
+                // normal keymap can still toggle the panel.
+                if self
+                    .explorer
+                    .as_ref()
+                    .is_some_and(|e| e.is_open() && e.focus)
+                {
+                    if let Some(explorer) = self.explorer.as_mut() {
+                        match explorer.handle_key(key, cx.editor) {
+                            super::explorer::Op::Ignored => {}
+                            super::explorer::Op::Consumed => {
+                                return EventResult::Consumed(None);
+                            }
+                            op => {
+                                let prompt = Self::explorer_prompt(op, cx.editor);
+                                return EventResult::Consumed(Some(Box::new(
+                                    move |compositor: &mut Compositor, _cx| {
+                                        compositor.push(Box::new(prompt));
+                                    },
+                                )));
+                            }
+                        }
+                    }
+                }
+
                 let mode = cx.editor.mode();
 
                 if !self.on_next_key(OnKeyCallbackKind::PseudoPending, &mut cx, key) {
@@ -1599,6 +1762,22 @@ impl Component for EditorView {
     fn render(&mut self, area: Rect, surface: &mut Surface, cx: &mut Context) {
         // clear with background color
         surface.set_style(area, cx.editor.theme.get("ui.background"));
+
+        // Carve a fixed column on the left for the persistent file explorer.
+        // Everything below operates on the (possibly) shrunk `area`, so the
+        // editor, bufferline and statusline all shift right automatically.
+        let explorer_area = match &self.explorer {
+            Some(explorer) if explorer.is_open() => {
+                Some(area.with_width(explorer.width.min(area.width)))
+            }
+            _ => None,
+        };
+        let full_area = area;
+        let area = match explorer_area {
+            Some(exp) => area.clip_left(exp.width),
+            None => area,
+        };
+
         let config = cx.editor.config();
 
         // check if bufferline should be rendered
@@ -1622,14 +1801,49 @@ impl Component for EditorView {
             Self::render_bufferline(cx.editor, area.with_height(1), surface);
         }
 
+        // When the explorer holds focus, render the editor as unfocused so
+        // its block cursor / cursorline disappear — only one cursor shows at
+        // a time.
+        let explorer_focused = self
+            .explorer
+            .as_ref()
+            .is_some_and(|e| e.is_open() && e.focus);
         for (view, is_focused) in cx.editor.tree.views() {
             let doc = cx.editor.document(view.doc).unwrap();
-            self.render_view(cx.editor, doc, view, area, surface, is_focused);
+            self.render_view(
+                cx.editor,
+                doc,
+                view,
+                area,
+                surface,
+                is_focused && !explorer_focused,
+            );
+        }
+
+        // The per-view statusline only spans the (shrunk) editor column. When
+        // the explorer is open, repaint the focused view's statusline across
+        // the full terminal width so the bottom bar isn't pushed right.
+        if explorer_area.is_some() {
+            let focus = cx.editor.tree.focus;
+            let view = cx.editor.tree.get(focus);
+            let doc = cx.editor.document(view.doc).unwrap();
+            let statusline_area = full_area
+                .clip_bottom(1) // drop the command line row
+                .clip_top(full_area.height.saturating_sub(2));
+            // Wipe the row first: the narrow per-view statusline already drew
+            // here and statusline rendering doesn't blank its spacer, so its
+            // text would otherwise bleed through.
+            surface.clear_with(statusline_area, cx.editor.theme.get("ui.statusline"));
+            // Always render it active so the mode indicator (NORMAL/INSERT…)
+            // stays visible even while the explorer holds keyboard focus.
+            let mut context =
+                statusline::RenderContext::new(cx.editor, doc, view, true, &self.spinners);
+            statusline::render(&mut context, statusline_area, surface);
         }
 
         if config.auto_info {
             if let Some(mut info) = cx.editor.autoinfo.take() {
-                info.render(area, surface, cx);
+                info.render(full_area, surface, cx);
                 cx.editor.autoinfo = Some(info)
             }
         }
@@ -1648,14 +1862,14 @@ impl Component for EditorView {
             };
 
             surface.set_string(
-                area.x,
-                area.y + area.height.saturating_sub(1),
+                full_area.x,
+                full_area.y + full_area.height.saturating_sub(1),
                 status_msg,
                 style,
             );
         }
 
-        if area.width.saturating_sub(status_msg_width as u16) > key_width {
+        if full_area.width.saturating_sub(status_msg_width as u16) > key_width {
             let mut disp = String::new();
             if let Some(count) = cx.editor.count {
                 disp.push_str(&count.to_string())
@@ -1673,8 +1887,8 @@ impl Component for EditorView {
                 0
             };
             surface.set_string(
-                area.x + area.width.saturating_sub(key_width + macro_width),
-                area.y + area.height.saturating_sub(1),
+                full_area.x + full_area.width.saturating_sub(key_width + macro_width),
+                full_area.y + full_area.height.saturating_sub(1),
                 disp.get(disp.len().saturating_sub(key_width as usize)..)
                     .unwrap_or(&disp),
                 style,
@@ -1685,8 +1899,8 @@ impl Component for EditorView {
                     .fg(helix_view::graphics::Color::Yellow)
                     .add_modifier(Modifier::BOLD);
                 surface.set_string(
-                    area.x + area.width.saturating_sub(3),
-                    area.y + area.height.saturating_sub(1),
+                    full_area.x + full_area.width.saturating_sub(3),
+                    full_area.y + full_area.height.saturating_sub(1),
                     &disp,
                     style,
                 );
@@ -1695,6 +1909,17 @@ impl Component for EditorView {
 
         if let Some(completion) = self.completion.as_mut() {
             completion.render(area, surface, cx);
+        }
+
+        if let (Some(exp_area), Some(explorer)) = (explorer_area, self.explorer.as_mut()) {
+            // Match the editor body: leave the bufferline row at the top (if
+            // shown) and the statusline + command line rows at the bottom, so
+            // the panel never paints over them.
+            let mut panel = exp_area.clip_bottom(2);
+            if use_bufferline {
+                panel = panel.clip_top(1);
+            }
+            explorer.render(panel, surface, cx.editor);
         }
     }
 

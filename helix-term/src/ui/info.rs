@@ -13,8 +13,14 @@ impl Component for Info {
         // Calculate the area of the terminal to modify. Because we want to
         // render at the bottom right, we use the viewport's width and height
         // which evaluate to the most bottom right coordinate.
-        let width = self.width + 2 + 2; // +2 for border, +2 for margin
-        let height = self.height + 2; // +2 for border
+        //
+        // Keep the popup from dominating the screen: cap it to roughly a
+        // third of the width and half the height of the viewport. Content
+        // beyond the cap is clipped by the Paragraph below.
+        let max_width = (viewport.width / 3).max(20);
+        let max_height = (viewport.height / 2).max(5);
+        let width = (self.width + 2 + 2).min(max_width); // +2 border, +2 margin
+        let height = (self.height + 2).min(max_height); // +2 for border
         let area = viewport.intersection(Rect::new(
             viewport.width.saturating_sub(width),
             viewport.height.saturating_sub(height + 2), // +2 for statusline

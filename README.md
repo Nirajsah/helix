@@ -30,6 +30,38 @@ All shortcuts/keymaps can be found [in the documentation on the website](https:/
 
 [Troubleshooting](https://github.com/helix-editor/helix/wiki/Troubleshooting)
 
+# Fork additions
+
+This fork adds a persistent, NvChad-style file explorer panel and a few
+quality-of-life tweaks on top of upstream Helix.
+
+![File explorer](./file-explorer.png)
+
+### Persistent file explorer
+
+A file tree that stays docked in a column on the left instead of opening as a
+modal picker. The editor is shrunk to make room for it, and the statusline
+spans the full width.
+
+- **`Space e`** — toggle the panel (rebinds the old modal `file_explorer`;
+  the new command is `toggle_file_explorer`).
+- **Navigation** (while focused): `j`/`k` move, `g`/`G` jump to top/bottom,
+  `l`/`Enter` open a file or expand a directory, `h` collapse or go to parent.
+- **File operations**: `a` create (trailing `/` makes a directory), `r`
+  rename/move, `d` delete — each opens a bottom input prompt.
+- **Focus switching**: `Ctrl-h` focuses the panel, `Ctrl-l` focuses the
+  editor; `q`/`Esc` hands focus back without closing the panel.
+- **Resizable**: drag the divider between the panel and the editor with the
+  mouse, or use `<` / `>` (also `-` / `=`) while focused. Width is clamped to
+  15–80 columns.
+- **Nerd Font icons** per file type and for open/closed directories (requires
+  a Nerd Font in your terminal).
+
+### Smaller hover/info popup
+
+The auto-info / hover popup is capped to roughly a third of the viewport width
+and half its height so it no longer dominates the screen on large documents.
+
 # Features
 
 - Vim-like modal editing
